@@ -46,13 +46,7 @@ extern "C" __global__ void explore_kernel(
     // rank = popcount(mask & ((1<<c)-1))
     uint32_t lowerMask = (c0 == 0) ? 0u : ((1u << c0) - 1u);
     uint32_t lower = static_cast<uint32_t>(mask) & lowerMask;
-    // popcount32
-    lower = lower - ((lower >> 1) & 0x55555555u);
-    lower = (lower & 0x33333333u) + ((lower >> 2) & 0x33333333u);
-    lower = (lower + (lower >> 4)) & 0x0F0F0F0Fu;
-    lower = lower + (lower >> 8);
-    lower = lower + (lower >> 16);
-    int rank = static_cast<int>(lower & 0x3Fu);
+    int rank = __popc(lower);
 
     int base = childBase[0];
     int child = childIds[base + rank];
@@ -96,12 +90,7 @@ extern "C" __global__ void explore_kernel(
         if (!pres) continue;
         uint32_t lowerM = (ch == 0) ? 0u : ((1u << ch) - 1u);
         uint32_t low = static_cast<uint32_t>(m) & lowerM;
-        low = low - ((low >> 1) & 0x55555555u);
-        low = (low & 0x33333333u) + ((low >> 2) & 0x33333333u);
-        low = (low + (low >> 4)) & 0x0F0F0F0Fu;
-        low = low + (low >> 8);
-        low = low + (low >> 16);
-        int r = static_cast<int>(low & 0x3Fu);
+        int r = __popc(low);
         int b = childBase[u];
         int v = childIds[b + r];
 
@@ -119,5 +108,29 @@ extern "C" __global__ void explore_kernel(
                 outKeys[idx] = key;
             }
         }
+    }
+}
+
+// Simple xorshift64* RNG for device-side board generation
+__device__ inline uint64_t xorshift64star(uint64_t x) {
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    return x * 2685821657736338717ULL;
+}
+
+extern "C" __global__ void fill_boards_kernel(
+    int32_t* __restrict__ boards,
+    int B,
+    uint64_t seed
+) {
+    int total = B * 16;
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    for (int i = tid; i < total; i += gridDim.x * blockDim.x) {
+        uint64_t x = seed ^ (0x9E3779B97F4A7C15ULL + static_cast<uint64_t>(i));
+        x = xorshift64star(x);
+        // Map to 0..25 uniformly
+        int32_t v = static_cast<int32_t>(x % 26ULL);
+        boards[i] = v;
     }
 }

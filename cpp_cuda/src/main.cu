@@ -10,6 +10,17 @@
 #include <string>
 #include <unordered_set>
 #include <vector>
+#include <chrono>
+#include <thrust/device_ptr.h>
+#include <thrust/device_vector.h>
+#include <thrust/sort.h>
+#include <thrust/unique.h>
+#include <thrust/iterator/transform_iterator.h>
+#include <thrust/reduce.h>
+#include <thrust/fill.h>
+#include <thrust/scatter.h>
+#include <thrust/execution_policy.h>
+#include <cub/cub.cuh>
 
 extern "C" __global__ void explore_kernel(
     const int32_t* boards,
@@ -24,6 +35,30 @@ extern "C" __global__ void explore_kernel(
     int64_t* outKeys,
     int32_t* outCount);
 
+extern "C" __global__ void fill_boards_kernel(
+    int32_t* boards,
+    int B,
+    uint64_t seed);
+
+// Map unique composite keys to (boardId, value=termScore[nodeId])
+__global__ void mapKeysToBoardAndValue(
+    const int64_t* __restrict__ keys,
+    int32_t n,
+    int32_t Nnodes,
+    const int32_t* __restrict__ termScore,
+    int32_t* __restrict__ outBoardIds,
+    int64_t* __restrict__ outValues) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int stride = blockDim.x * gridDim.x;
+    for (int i = idx; i < n; i += stride) {
+        int64_t key = keys[i];
+        int32_t boardId = static_cast<int32_t>(key / static_cast<int64_t>(Nnodes));
+        int32_t nodeId = static_cast<int32_t>(key % static_cast<int64_t>(Nnodes));
+        outBoardIds[i] = boardId;
+        outValues[i] = static_cast<int64_t>(termScore[nodeId]);
+    }
+}
+
 #define CUDA_CHECK(ans)                                                      \
     {                                                                        \
         cudaError_t err = (ans);                                             \
@@ -34,6 +69,23 @@ extern "C" __global__ void explore_kernel(
     }
 
 using namespace boggle;
+
+// Device functors used by Thrust; defined at file scope to avoid NVCC issues
+struct KeyToBoard {
+    int64_t N;
+    __host__ __device__ int64_t operator()(int64_t key) const {
+        return key / N;
+    }
+};
+
+struct KeyToScore {
+    int64_t N;
+    const int32_t* scores;
+    __host__ __device__ int64_t operator()(int64_t key) const {
+        int64_t node = key % N;
+        return static_cast<int64_t>(scores[node]);
+    }
+};
 
 static std::vector<std::string> readWords(const std::string& path) {
     std::ifstream in(path);
@@ -55,7 +107,6 @@ static void printBoard(const std::vector<int32_t>& boards, int boardIdx) {
         char letter = 'a' + static_cast<char>(boards[idx]);
         std::cout<<letter;
     }
-    std::cout<<std::endl;
 }
 
 int main(int argc, char** argv) {
@@ -66,13 +117,10 @@ int main(int argc, char** argv) {
     auto nodes = buildCpuTrie(words, /*storeWordIds=*/true);
     auto flat = flattenTrie(nodes, words);
 
-    // Prepare boards
-    int B = 10000000;
-    int boards_to_print=10;
-    std::vector<int32_t> boards(B * 16);
-    std::mt19937 rng(42);
-    std::uniform_int_distribution<int> dist(0, 25);
-    for (int i = 0; i < B * 16; ++i) boards[i] = static_cast<int32_t>(dist(rng));
+    // Batch size and preview count
+    int B = 3000000;
+    int boards_to_print = 10;
+    int print_every = 100; // print boards every N batches
 
     // Neighbors for 4x4
     auto neighbors = computeNeighborMatrix(4); // [16*8]
@@ -85,7 +133,7 @@ int main(int argc, char** argv) {
     int64_t* dOutKeys = nullptr;
     int32_t* dOutCount = nullptr;
 
-    CUDA_CHECK(cudaMalloc(&dBoards, boards.size() * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&dBoards, static_cast<size_t>(B) * 16 * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&dNeighbors, neighbors.size() * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&dAlpha, flat.alphaMask.size() * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&dBase, flat.childBase.size() * sizeof(int32_t)));
@@ -98,7 +146,7 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMalloc(&dOutKeys, maxOut * sizeof(int64_t)));
     CUDA_CHECK(cudaMalloc(&dOutCount, sizeof(int32_t)));
 
-    CUDA_CHECK(cudaMemcpy(dBoards, boards.data(), boards.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    // Boards are generated on device per-iteration
     CUDA_CHECK(cudaMemcpy(dNeighbors, neighbors.data(), neighbors.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(dAlpha, flat.alphaMask.data(), flat.alphaMask.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(dBase, flat.childBase.data(), flat.childBase.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
@@ -112,62 +160,193 @@ int main(int argc, char** argv) {
     int threads = 256;
     int blocks = (B * 16 + threads - 1) / threads;
 
-    // Create CUDA events for timing
-    cudaEvent_t start, stop;
+    // Create stream and timing events
+    cudaStream_t stream;
+    CUDA_CHECK(cudaStreamCreate(&stream));
+    cudaEvent_t start, stop, postStartEv, postStopEv;
+    cudaEvent_t sortStartEv, sortStopEv;
+    cudaEvent_t uniqStartEv, uniqStopEv;
+    cudaEvent_t reduceStartEv, reduceStopEv;
+    cudaEvent_t zeroStartEv, zeroStopEv;
+    cudaEvent_t scatterStartEv, scatterStopEv;
+    cudaEvent_t mapStartEv, mapStopEv;
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
+    CUDA_CHECK(cudaEventCreate(&postStartEv));
+    CUDA_CHECK(cudaEventCreate(&postStopEv));
+    CUDA_CHECK(cudaEventCreate(&sortStartEv));
+    CUDA_CHECK(cudaEventCreate(&sortStopEv));
+    CUDA_CHECK(cudaEventCreate(&uniqStartEv));
+    CUDA_CHECK(cudaEventCreate(&uniqStopEv));
+    CUDA_CHECK(cudaEventCreate(&reduceStartEv));
+    CUDA_CHECK(cudaEventCreate(&reduceStopEv));
+    CUDA_CHECK(cudaEventCreate(&zeroStartEv));
+    CUDA_CHECK(cudaEventCreate(&zeroStopEv));
+    CUDA_CHECK(cudaEventCreate(&scatterStartEv));
+    CUDA_CHECK(cudaEventCreate(&scatterStopEv));
+    CUDA_CHECK(cudaEventCreate(&mapStartEv));
+    CUDA_CHECK(cudaEventCreate(&mapStopEv));
 
-    // Record start time
-    CUDA_CHECK(cudaEventRecord(start));
+    // Preallocate device buffers for postprocessing results
+    thrust::device_vector<int32_t> dUniqueBoardIds(maxOut);
+    thrust::device_vector<int64_t> dBoardAggregates(maxOut);
+    thrust::device_vector<int64_t> dPerBoard(static_cast<size_t>(B));
 
-    explore_kernel<<<blocks, threads>>>(
-        dBoards, B, dNeighbors, dAlpha, dBase, dChild, dTermFlags, dTermScore, Nnodes, dOutKeys, dOutCount);
-    CUDA_CHECK(cudaGetLastError());
+    // CUB temp and working buffers (persistent)
+    int64_t* dKeysAlt = nullptr;
+    int32_t* dBoardIds = nullptr;
+    int64_t* dValues = nullptr;
+    int32_t* dNumUniqueDev = nullptr;
+    int32_t* dNumBoardsDev = nullptr;
+    void* dTempSort = nullptr; size_t tempSortBytes = 0;
+    void* dTempUnique = nullptr; size_t tempUniqueBytes = 0;
+    void* dTempReduce = nullptr; size_t tempReduceBytes = 0;
 
-    // Record stop time
-    CUDA_CHECK(cudaEventRecord(stop));
-    CUDA_CHECK(cudaEventSynchronize(stop));
+    CUDA_CHECK(cudaMalloc(&dKeysAlt, maxOut * sizeof(int64_t)));
+    CUDA_CHECK(cudaMalloc(&dBoardIds, maxOut * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&dValues, maxOut * sizeof(int64_t)));
+    CUDA_CHECK(cudaMalloc(&dNumUniqueDev, sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&dNumBoardsDev, sizeof(int32_t)));
 
-    // Calculate elapsed time
-    float milliseconds = 0;
-    CUDA_CHECK(cudaEventElapsedTime(&milliseconds, start, stop));
-    float seconds = milliseconds / 1000.0f;
-    float boardsPerSec = B / seconds;
+    // Query and allocate CUB temp storage at max sizes
+    cub::DeviceRadixSort::SortKeys(nullptr, tempSortBytes, dOutKeys, dKeysAlt, static_cast<int>(maxOut), 0, 64, stream);
+    CUDA_CHECK(cudaMalloc(&dTempSort, tempSortBytes));
+    cub::DeviceSelect::Unique(nullptr, tempUniqueBytes, dKeysAlt, dOutKeys, dNumUniqueDev, static_cast<int>(maxOut), stream);
+    CUDA_CHECK(cudaMalloc(&dTempUnique, tempUniqueBytes));
+    cub::DeviceReduce::ReduceByKey(nullptr, tempReduceBytes,
+        dBoardIds, thrust::raw_pointer_cast(dUniqueBoardIds.data()),
+        dValues, thrust::raw_pointer_cast(dBoardAggregates.data()),
+        dNumBoardsDev,
+        cub::Sum(),
+        static_cast<int>(maxOut),
+        stream);
+    CUDA_CHECK(cudaMalloc(&dTempReduce, tempReduceBytes));
 
-    CUDA_CHECK(cudaDeviceSynchronize());
+    auto wallStart = std::chrono::high_resolution_clock::now();
+    int64_t totalBoardsProcessed = 0;
+    int64_t iter = 0;
 
-    // Copy back results
-    int32_t outCount = 0;
-    CUDA_CHECK(cudaMemcpy(&outCount, dOutCount, sizeof(int32_t), cudaMemcpyDeviceToHost));
-    outCount = std::max(0, outCount);
-    if (outCount > static_cast<int32_t>(maxOut)) outCount = static_cast<int32_t>(maxOut);
-    std::vector<int64_t> keys(outCount);
-    CUDA_CHECK(cudaMemcpy(keys.data(), dOutKeys, outCount * sizeof(int64_t), cudaMemcpyDeviceToHost));
+    while (true) {
+        // 1) Generate random boards on device
+        uint64_t seed = 0x12345678ABCDEF00ULL ^ static_cast<uint64_t>(iter * 1315423911ULL);
+        fill_boards_kernel<<<blocks, threads, 0, stream>>>(dBoards, B, seed);
 
-    // Deduplicate keys and aggregate per-board sums on host (simple and fast enough)
-    std::sort(keys.begin(), keys.end());
-    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+        // 2) Reset output counter and run kernel
+        CUDA_CHECK(cudaMemsetAsync(dOutCount, 0, sizeof(int32_t), stream));
+        CUDA_CHECK(cudaEventRecord(start, stream));
+        explore_kernel<<<blocks, threads, 0, stream>>>(
+            dBoards, B, dNeighbors, dAlpha, dBase, dChild, dTermFlags, dTermScore, Nnodes, dOutKeys, dOutCount);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaEventRecord(stop, stream));
 
-    std::vector<int64_t> perBoard(B, 0);
-    for (int64_t key : keys) {
-        int boardId = static_cast<int>(key / Nnodes);
-        int nodeId = static_cast<int>(key % Nnodes);
-        perBoard[boardId] += flat.termScoreSum[nodeId];
+        // Read back emitted key count
+        int32_t outCount = 0;
+        CUDA_CHECK(cudaMemcpyAsync(&outCount, dOutCount, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (outCount < 0) outCount = 0;
+        if (outCount > static_cast<int32_t>(maxOut)) outCount = static_cast<int32_t>(maxOut);
 
+        // 3) GPU postprocess with CUB: sort -> unique -> map -> reduce_by_key -> scatter
+        CUDA_CHECK(cudaEventRecord(postStartEv, stream));
+        // Sort keys into dKeysAlt
+        CUDA_CHECK(cudaEventRecord(sortStartEv, stream));
+        cub::DeviceRadixSort::SortKeys(dTempSort, tempSortBytes, dOutKeys, dKeysAlt, outCount, 0, 64, stream);
+        CUDA_CHECK(cudaEventRecord(sortStopEv, stream));
+        // Unique sorted keys into dOutKeys, get count in dNumUniqueDev
+        CUDA_CHECK(cudaEventRecord(uniqStartEv, stream));
+        cub::DeviceSelect::Unique(dTempUnique, tempUniqueBytes, dKeysAlt, dOutKeys, dNumUniqueDev, outCount, stream);
+        CUDA_CHECK(cudaEventRecord(uniqStopEv, stream));
+        int32_t uniqueCount = 0;
+        CUDA_CHECK(cudaMemcpyAsync(&uniqueCount, dNumUniqueDev, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        // Map unique keys to (boardId, value)
+        CUDA_CHECK(cudaEventRecord(mapStartEv, stream));
+        {
+            int tpb = 256;
+            int grid = (uniqueCount + tpb - 1) / tpb;
+            grid = grid > 0 ? grid : 1;
+            mapKeysToBoardAndValue<<<grid, tpb, 0, stream>>>(dOutKeys, uniqueCount, Nnodes, dTermScore, dBoardIds, dValues);
+            CUDA_CHECK(cudaGetLastError());
+        }
+        CUDA_CHECK(cudaEventRecord(mapStopEv, stream));
+        // Reduce by key (boardId) summing values -> dUniqueBoardIds, dBoardAggregates
+        CUDA_CHECK(cudaEventRecord(reduceStartEv, stream));
+        cub::DeviceReduce::ReduceByKey(
+            dTempReduce, tempReduceBytes,
+            dBoardIds, thrust::raw_pointer_cast(dUniqueBoardIds.data()),
+            dValues, thrust::raw_pointer_cast(dBoardAggregates.data()),
+            dNumBoardsDev,
+            cub::Sum(),
+            uniqueCount,
+            stream);
+        CUDA_CHECK(cudaEventRecord(reduceStopEv, stream));
+        int32_t numBoardsWithHits = 0;
+        CUDA_CHECK(cudaMemcpyAsync(&numBoardsWithHits, dNumBoardsDev, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        // Zero and scatter into dense per-board array
+        CUDA_CHECK(cudaEventRecord(zeroStartEv, stream));
+        CUDA_CHECK(cudaMemsetAsync(thrust::raw_pointer_cast(dPerBoard.data()), 0, static_cast<size_t>(B) * sizeof(int64_t), stream));
+        CUDA_CHECK(cudaEventRecord(zeroStopEv, stream));
+        CUDA_CHECK(cudaEventRecord(scatterStartEv, stream));
+        thrust::scatter(thrust::cuda::par.on(stream),
+                        dBoardAggregates.begin(), dBoardAggregates.begin() + numBoardsWithHits,
+                        dUniqueBoardIds.begin(), dPerBoard.begin());
+        CUDA_CHECK(cudaEventRecord(scatterStopEv, stream));
+        CUDA_CHECK(cudaEventRecord(postStopEv, stream));
+        CUDA_CHECK(cudaEventSynchronize(postStopEv));
+
+        // 4) Copy and print preview boards and scores every N batches
+        if (boards_to_print > 0 && (iter % print_every == 0)) {
+            std::vector<int32_t> boardsPreview(static_cast<size_t>(boards_to_print) * 16);
+            CUDA_CHECK(cudaMemcpy(boardsPreview.data(), dBoards, static_cast<size_t>(boards_to_print) * 16 * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            std::vector<int64_t> scoresPreview(static_cast<size_t>(boards_to_print));
+            CUDA_CHECK(cudaMemcpy(scoresPreview.data(), thrust::raw_pointer_cast(dPerBoard.data()), static_cast<size_t>(boards_to_print) * sizeof(int64_t), cudaMemcpyDeviceToHost));
+            for (int i = 0; i < boards_to_print; ++i) {
+                // std::cout << "Board " << i << " (Score: " << scoresPreview[i] << "):\n";
+                printBoard(boardsPreview, i);
+                std::cout<<": "<<scoresPreview[i]<<std::endl;
+            }
+        }
+
+        // 5) Metrics
+        float kernelMs = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&kernelMs, start, stop));
+        float gpuPostMs = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&gpuPostMs, postStartEv, postStopEv));
+        float sortMs = 0.0f, uniqMs = 0.0f, mapMs = 0.0f, reduceMs = 0.0f, zeroMs = 0.0f, scatterMs = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&sortMs, sortStartEv, sortStopEv));
+        CUDA_CHECK(cudaEventElapsedTime(&uniqMs, uniqStartEv, uniqStopEv));
+        CUDA_CHECK(cudaEventElapsedTime(&mapMs, mapStartEv, mapStopEv));
+        CUDA_CHECK(cudaEventElapsedTime(&reduceMs, reduceStartEv, reduceStopEv));
+        CUDA_CHECK(cudaEventElapsedTime(&zeroMs, zeroStartEv, zeroStopEv));
+        CUDA_CHECK(cudaEventElapsedTime(&scatterMs, scatterStartEv, scatterStopEv));
+
+        totalBoardsProcessed += B;
+        iter += 1;
+
+        auto wallNow = std::chrono::high_resolution_clock::now();
+        double wallSec = std::chrono::duration<double>(wallNow - wallStart).count();
+        double kernelThroughput = static_cast<double>(B) / (kernelMs / 1000.0);
+        double e2eThroughput = static_cast<double>(B) / ((kernelMs + gpuPostMs) / 1000.0);
+        double rollingThroughput = static_cast<double>(totalBoardsProcessed) / wallSec;
+
+        std::cout << "batch " << iter
+                  << ": out=" << outCount
+                  << ", uniq=" << uniqueCount
+                  << ", kernel_ms=" << kernelMs
+                  << ", post_ms=" << gpuPostMs
+                  << " (sort=" << sortMs
+                  << ", unique=" << uniqMs
+                  << ", map=" << mapMs
+                  << ", reduce=" << reduceMs
+                  << ", zero=" << zeroMs
+                  << ", scatter=" << scatterMs << ")"
+                  << ", kernel_bps=" << kernelThroughput
+                  << ", e2e_bps=" << e2eThroughput
+                  << ", rolling_bps=" << rollingThroughput
+                  << "\n";
+        std::cout.flush();
     }
-
-    // Print each board with its score
-    for (int i = 0; i < boards_to_print; ++i) {
-        std::cout << "Board " << i << " (Score: " << perBoard[i] << "):\n";
-        printBoard(boards, i);
-        std::cout << "\n";
-    }
-
-    // Print summary and throughput info
-    std::cout << "========================================\n";
-    std::cout << "Boards: " << B << ", unique (board,node) hits: " << keys.size() << "\n";
-    std::cout << "Kernel time: " << milliseconds << " ms (" << seconds << " s)\n";
-    std::cout << "Performance: " << boardsPerSec << " boards/sec\n";
 
     // Cleanup
     cudaFree(dBoards);
@@ -179,8 +358,24 @@ int main(int argc, char** argv) {
     cudaFree(dTermScore);
     cudaFree(dOutKeys);
     cudaFree(dOutCount);
+    // Unreachable in infinite loop, but kept for completeness
     cudaEventDestroy(start);
     cudaEventDestroy(stop);
+    cudaEventDestroy(postStartEv);
+    cudaEventDestroy(postStopEv);
+    cudaEventDestroy(sortStartEv);
+    cudaEventDestroy(sortStopEv);
+    cudaEventDestroy(uniqStartEv);
+    cudaEventDestroy(uniqStopEv);
+    cudaEventDestroy(mapStartEv);
+    cudaEventDestroy(mapStopEv);
+    cudaEventDestroy(reduceStartEv);
+    cudaEventDestroy(reduceStopEv);
+    cudaEventDestroy(zeroStartEv);
+    cudaEventDestroy(zeroStopEv);
+    cudaEventDestroy(scatterStartEv);
+    cudaEventDestroy(scatterStopEv);
+    cudaStreamDestroy(stream);
 
     return 0;
 }
