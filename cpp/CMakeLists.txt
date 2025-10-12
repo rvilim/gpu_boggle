@@ -1,40 +1,27 @@
-cmake_minimum_required(VERSION 3.20)
-project(boggle_cuda LANGUAGES CXX CUDA)
+cmake_minimum_required(VERSION 3.16)
+project(boggle_cpu LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Enable device linking and relocatable device code for separate compilation
-set(CMAKE_CUDA_STANDARD 17)
-set(CMAKE_CUDA_STANDARD_REQUIRED ON)
-set(CMAKE_CUDA_SEPARABLE_COMPILATION ON)
-
-# Default to Release
-if(NOT CMAKE_BUILD_TYPE)
-  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
-endif()
-
-# On some toolchains, we need to specify a default arch; allow override via -DCMAKE_CUDA_ARCHITECTURES
-if(NOT CMAKE_CUDA_ARCHITECTURES)
-  # Common default; adjust as needed
-  set(CMAKE_CUDA_ARCHITECTURES 75 80 86)
-endif()
-
-add_library(boggle_cuda_lib
-  src/trie.cpp
-  src/kernels.cu
+add_library(boggle_cpu_lib
+    src/trie.cpp
+    src/solver.cpp
 )
 
-target_include_directories(boggle_cuda_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(boggle_cpu_lib PUBLIC include)
 
-# Fast math can help for bit ops; optional
-# target_compile_options(boggle_cuda_lib PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
+add_executable(boggle_cpu src/main.cpp)
 
-add_executable(boggle_cuda src/main.cpp)
-
-target_link_libraries(boggle_cuda PRIVATE boggle_cuda_lib)
-
-# On macOS, CUDA is generally unavailable; warn users clearly
-if(APPLE)
-  message(WARNING "You are building on macOS. Modern macOS versions do not support NVIDIA CUDA. Build and run this on Linux or Windows with an NVIDIA GPU and CUDA toolkit installed.")
+# Prefer high optimization for CPU search
+if (MSVC)
+  target_compile_options(boggle_cpu_lib PRIVATE /O2 /W4)
+  target_compile_options(boggle_cpu PRIVATE /O2 /W4)
+else()
+  target_compile_options(boggle_cpu_lib PRIVATE -O3 -march=native -Wall -Wextra -Wpedantic)
+  target_compile_options(boggle_cpu PRIVATE -O3 -march=native -Wall -Wextra -Wpedantic)
 endif()
+
+# Link the lib to the executable
+target_link_libraries(boggle_cpu PRIVATE boggle_cpu_lib)

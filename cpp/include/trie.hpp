@@ -4,14 +4,14 @@
 #include <unordered_map>
 #include <vector>
 
-namespace boggle {
+namespace boggle_cpu {
 
 constexpr int kAlphabet = 26;
 
 inline int letterId(char c) {
 	char cl = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-	if (cl < a || cl > z) return -1;
-	return cl - a;
+	if (cl < 'a' || cl > 'z') return -1;
+	return cl - 'a';
 }
 
 struct CpuNode {
@@ -41,4 +41,4 @@ std::vector<int32_t> computeNeighborMatrix(int boardSize);
 // Boggle scoring
 int scorePoints(int length);
 
-} // namespace boggle
+} // namespace boggle_cpu

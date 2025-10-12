@@ -1,146 +1,69 @@
+#include "solver.hpp"
 #include "trie.hpp"
 
-#include <cuda_runtime.h>
-
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <fstream>
 #include <iostream>
 #include <random>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
-extern "C" __global__ void explore_kernel(
-    const int32_t* boards,
-    int B,
-    const int32_t* neighbors,
-    const int32_t* alphaMask,
-    const int32_t* childBase,
-    const int32_t* childIds,
-    const uint8_t* isTerminal,
-    const int32_t* termScoreSum,
-    int Nnodes,
-    int64_t* outKeys,
-    int32_t* outCount);
-
-#define CUDA_CHECK(ans)                                                      \
-    {                                                                        \
-        cudaError_t err = (ans);                                             \
-        if (err != cudaSuccess) {                                            \
-            std::cerr << "CUDA error: " << cudaGetErrorString(err) << "\n"; \
-            std::exit(1);                                                    \
-        }                                                                    \
-    }
-
-using namespace boggle;
+using namespace boggle_cpu;
 
 static std::vector<std::string> readWords(const std::string& path) {
-    std::ifstream in(path);
-    if (!in) {
-        throw std::runtime_error("Failed to open words file: " + path);
-    }
-    std::vector<std::string> words;
-    std::string line;
-    while (std::getline(in, line)) {
-        if (!line.empty() && line.back() == r) line.pop_back();
-        words.push_back(line);
-    }
-    return words;
+	std::ifstream in(path);
+	if (!in) {
+		throw std::runtime_error("Failed to open words file: " + path);
+	}
+	std::vector<std::string> words;
+	std::string line;
+	while (std::getline(in, line)) {
+		if (!line.empty() && line.back() == '\r') line.pop_back();
+		words.push_back(line);
+	}
+	return words;
+}
+
+static void printBoard(const std::vector<int32_t>& boards, int boardIdx) {
+	for (int i = 0; i < 16; i++) {
+		int idx = boardIdx * 16 + i;
+		char letter = 'a' + static_cast<char>(boards[idx]);
+		std::cout << letter;
+	}
+	std::cout << std::endl;
 }
 
 int main(int argc, char** argv) {
-    std::string filename = (argc > 1) ? argv[1] : "enable2k.txt";
+	std::string filename = (argc > 1) ? argv[1] : "enable2k.txt";
+	int B = (argc > 2) ? std::stoi(argv[2]) : 1000;
 
-    // Build trie
-    auto words = readWords(filename);
-    auto nodes = buildCpuTrie(words, /*storeWordIds=*/true);
-    auto flat = flattenTrie(nodes, words);
+	auto words = readWords(filename);
+	auto nodes = buildCpuTrie(words, /*storeWordIds=*/true);
+	auto flat = flattenTrie(nodes, words);
 
-    // Prepare boards
-    int B = 1000;
-    std::vector<int32_t> boards(B * 16);
-    std::mt19937 rng(42);
-    std::uniform_int_distribution<int> dist(0, 25);
-    for (int i = 0; i < B * 16; ++i) boards[i] = static_cast<int32_t>(dist(rng));
+	std::vector<int32_t> boards(B * 16);
+	std::mt19937 rng(42);
+	std::uniform_int_distribution<int> dist(0, 25);
+	for (int i = 0; i < B * 16; ++i) boards[i] = static_cast<int32_t>(dist(rng));
 
-    // Neighbors for 4x4
-    auto neighbors = computeNeighborMatrix(4); // [16*8]
+	auto t0 = std::chrono::high_resolution_clock::now();
+	auto scores = solveBoards(flat, boards);
+	auto t1 = std::chrono::high_resolution_clock::now();
+	double seconds = std::chrono::duration<double>(t1 - t0).count();
+	double boardsPerSec = B / seconds;
 
-    // Device buffers
-    int Nnodes = static_cast<int>(flat.alphaMask.size());
+	int boards_to_print = std::min(10, B);
+	for (int i = 0; i < boards_to_print; ++i) {
+		std::cout << "Board " << i << " (Score: " << scores[i] << ")\n";
+		printBoard(boards, i);
+		std::cout << "\n";
+	}
 
-    int32_t *dBoards = nullptr, *dNeighbors = nullptr, *dAlpha = nullptr, *dBase = nullptr, *dChild = nullptr, *dTermScore = nullptr;
-    uint8_t* dTermFlags = nullptr;
-    int64_t* dOutKeys = nullptr;
-    int32_t* dOutCount = nullptr;
-
-    CUDA_CHECK(cudaMalloc(&dBoards, boards.size() * sizeof(int32_t)));
-    CUDA_CHECK(cudaMalloc(&dNeighbors, neighbors.size() * sizeof(int32_t)));
-    CUDA_CHECK(cudaMalloc(&dAlpha, flat.alphaMask.size() * sizeof(int32_t)));
-    CUDA_CHECK(cudaMalloc(&dBase, flat.childBase.size() * sizeof(int32_t)));
-    CUDA_CHECK(cudaMalloc(&dChild, flat.childIds.size() * sizeof(int32_t)));
-    CUDA_CHECK(cudaMalloc(&dTermFlags, flat.isTerminal.size() * sizeof(uint8_t)));
-    CUDA_CHECK(cudaMalloc(&dTermScore, flat.termScoreSum.size() * sizeof(int32_t)));
-
-    // Worst-case, we could hit many nodes; allocate a generous buffer
-    size_t maxOut = static_cast<size_t>(B) * 16 * 32; // heuristic upper bound
-    CUDA_CHECK(cudaMalloc(&dOutKeys, maxOut * sizeof(int64_t)));
-    CUDA_CHECK(cudaMalloc(&dOutCount, sizeof(int32_t)));
-
-    CUDA_CHECK(cudaMemcpy(dBoards, boards.data(), boards.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(dNeighbors, neighbors.data(), neighbors.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(dAlpha, flat.alphaMask.data(), flat.alphaMask.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(dBase, flat.childBase.data(), flat.childBase.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(dChild, flat.childIds.data(), flat.childIds.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(dTermFlags, flat.isTerminal.data(), flat.isTerminal.size() * sizeof(uint8_t), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(dTermScore, flat.termScoreSum.data(), flat.termScoreSum.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
-
-    CUDA_CHECK(cudaMemset(dOutCount, 0, sizeof(int32_t)));
-
-    // Launch kernel
-    int threads = 256;
-    int blocks = (B * 16 + threads - 1) / threads;
-
-    explore_kernel<<<blocks, threads>>>(
-        dBoards, B, dNeighbors, dAlpha, dBase, dChild, dTermFlags, dTermScore, Nnodes, dOutKeys, dOutCount);
-    CUDA_CHECK(cudaGetLastError());
-    CUDA_CHECK(cudaDeviceSynchronize());
-
-    // Copy back results
-    int32_t outCount = 0;
-    CUDA_CHECK(cudaMemcpy(&outCount, dOutCount, sizeof(int32_t), cudaMemcpyDeviceToHost));
-    outCount = std::max(0, outCount);
-    if (outCount > static_cast<int32_t>(maxOut)) outCount = static_cast<int32_t>(maxOut);
-    std::vector<int64_t> keys(outCount);
-    CUDA_CHECK(cudaMemcpy(keys.data(), dOutKeys, outCount * sizeof(int64_t), cudaMemcpyDeviceToHost));
-
-    // Deduplicate keys and aggregate per-board sums on host (simple and fast enough)
-    std::sort(keys.begin(), keys.end());
-    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
-
-    std::vector<int64_t> perBoard(B, 0);
-    for (int64_t key : keys) {
-        int boardId = static_cast<int>(key / Nnodes);
-        int nodeId = static_cast<int>(key % Nnodes);
-        perBoard[boardId] += flat.termScoreSum[nodeId];
-    }
-
-    // Print first few and throughput-ish info
-    int64_t sum = 0;
-    for (int i = 0; i < B; ++i) sum += perBoard[i];
-    std::cout << "Boards: " << B << ", unique (board,node) hits: " << keys.size() << ", total score sum: " << sum << "\n";
-
-    // Cleanup
-    cudaFree(dBoards);
-    cudaFree(dNeighbors);
-    cudaFree(dAlpha);
-    cudaFree(dBase);
-    cudaFree(dChild);
-    cudaFree(dTermFlags);
-    cudaFree(dTermScore);
-    cudaFree(dOutKeys);
-    cudaFree(dOutCount);
-
-    return 0;
+	std::cout << "========================================\n";
+	std::cout << "Boards: " << B << "\n";
+	std::cout << "Time: " << seconds << " s\n";
+	std::cout << "Performance: " << boardsPerSec << " boards/sec\n";
+	return 0;
 }

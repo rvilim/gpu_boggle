@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <stdexcept>
 
-namespace boggle {
+namespace boggle_cpu {
 
 int scorePoints(int length) {
 	if (length < 3) return 0;
@@ -123,4 +123,4 @@ std::vector<int32_t> computeNeighborMatrix(int boardSize) {
 	return neighbors;
 }
 
-} // namespace boggle
+} // namespace boggle_cpu
