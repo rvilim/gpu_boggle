@@ -7,60 +7,32 @@ Terminology:
 
 We start out with only 16 states (in the case of 4x4, one for each possible word starting point) and apply the "step" algorithm to each once. Because we can go many ways from each position we may end up with more than 16 next "states", e.g. we are at the second level in the trie and at different positions on the board.
 
-This collection of "states" I call the frontier, it will in general grow as we go, then shrink as words end/hit dead ends. Our algorith is going to focus on just moving all the points one "step". The key to this algorithm is that we want to do this in a branch free way so that it can run efficiently on a gpu.
+This collection of "states" I call the frontier, it will in general grow as we go, then shrink as words end/hit dead ends. Our algorithm focuses on just moving all the points one "step" with minimal branching.
 
-## Core Arrays
-
-```cpp
-int32_t alphaMask[N];     // Bitmask of which letters are children
-int32_t childBase[N];     // Starting index in childIds array
-int32_t childIds[M];      // Flattened array of all child nodes
-uint8_t isTerminal[N];    // 1 if this node represents a complete word
-int32_t termScoreSum[N];  // Precomputed score for words ending at this node
-```
-
-## How to navigate the trie. 
-
-- `alphaMask[u]` is a 32-bit integer where bit `c` is set (1) if letter `c` exists as a child
-- Bitshifting `mask >> c` moves bit `c` to position 0
-- AND-ing with 1 extracts that bit (e.g. is there a child for this letter)
-- The **rank** is how many children come alphabetically before `c`
-- We compute this by masking out all bits >= `c` and counting the remaining 1-bits
-- `__popc()` (population count) efficiently counts set bits in hardware
-
-The alphabetization is key here, it lets us find the child node childBase tells us at what index does the children of this node start at, then the number of set bits (after we bitshift to the child we care about) telsl us what we need to add to that offset in order to get to the child we want.
+## Core Arrays (cpp_ref)
 
 ```cpp
-// 1. Check if letter c exists as a child
-int mask = alphaMask[u];
-int present = (mask >> c) & 1;
-if (!present) return -1;  // No such child
-
-// 2. Compute the rank (index among children)
-uint32_t lowerMask = (1u << c) - 1;        // Mask for all letters < c
-uint32_t lower = mask & lowerMask;          // Keep only set bits below c
-int rank = __popc(lower);                   // Count bits = rank
-
-// 3. Index into childIds array
-int base = childBase[u];
-int child = childIds[base + rank];
+// Direct child lookup (no bit twiddling)
+int32_t childIndex[N*26];   // childIndex[u*26 + c] = child node or -1
+uint8_t isTerminal[N];      // 1 if this node represents a complete word
+int32_t termScore[N];       // Precomputed score for the terminal word at this node
 ```
 
-**Example:**
+Each node stores whether it is terminal and, if so, the score of the word that ends there in `termScore[u]`. Navigation is done via `childIndex` so there is no per-step bit manipulation.
 
-If node `u` has children for letters [a, d, e, g] (indices 0, 3, 4, 6):
-- `alphaMask[u] = 0b01011001` (bits 0,3,4,6 are set)
-- `childBase[u] = 42` (children start at index 42)
-- `childIds[42..45] = [node_a, node_d, node_e, node_g]`
+## How to navigate the trie (cpp_ref)
 
-To find child for letter 'e' (c=4):
-1. `(mask >> 4) & 1 = (0b01011001 >> 4) & 1 = 0b0101 & 1 = 1` so this child exists
-2. `lowerMask = (1 << 4) - 1 = 0b00001111`
-3. `lower = 0b01011001 & 0b00001111 = 0b00001001`
-4. `rank = __popc(0b00001001) = 2` (two bits set: positions 0 and 3)
-5. `child = childIds[42 + 2] = childIds[44] = node_e`
+Use a direct 2D mapping indexed by `(node, letter)`:
 
-This only works because we alphabetized the children. This means we can look up the offset (in the above example 42) then know its the second child past childBase[u] because once we did all the bitshift nonsense we had two set bits left,
+```cpp
+int child = childIndex[u * 26 + c];  // -1 if no such child
+```
+
+The `childIndex` array provides O(1) navigation per `(node, letter)` without per-step arithmetic.
+
+## Terminal scoring and de-duplication (cpp_ref)
+
+When a traversal reaches a terminal node `u`, we add `termScore[u]` to the current board's total. To avoid counting the same terminal node multiple times on the same board (via different paths), we track the last board number seen per node and only add once per board.
 
 ## Visited Bitmask
 
@@ -73,5 +45,5 @@ Each path through the board maintains a 32-bit visited mask where bit `i` is set
 3. Skip neighbors that are:
    - Out of bounds (encoded as -1)
    - Already visited (check bitmask)
-   - Not valid in the trie (bitshift check)
+   - Not valid in the trie (child lookup returns -1)
 4. When we reach a terminal trie node, record it
