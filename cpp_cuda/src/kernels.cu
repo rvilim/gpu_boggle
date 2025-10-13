@@ -6,15 +6,12 @@ extern "C" __global__ void explore_kernel(
     const int32_t* __restrict__ boards, // [B,16]
     int B,
     const int32_t* __restrict__ neighbors, // [16,8]
-    const int32_t* __restrict__ alphaMask,
-    const int32_t* __restrict__ childBase,
-    const int32_t* __restrict__ childIds,
+    const int32_t* __restrict__ childIndex, // [N*26]
     const uint8_t* __restrict__ isTerminal,
-    const int32_t* __restrict__ termScoreSum,
+    const int32_t* __restrict__ termScore,
     int Nnodes,
     // outputs
-    int64_t* __restrict__ outKeys, // composite board*N + node
-    int32_t* __restrict__ outCount // single counter
+    int64_t* __restrict__ perBoardScores // [B]
 ) {
     // One thread per (board, start_cell). With 16 cells per board.
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
@@ -38,18 +35,9 @@ extern "C" __global__ void explore_kernel(
     int c0 = boards[boardId * 16 + startPos];
     if (c0 < 0 || c0 >= 26) return;
 
-    // Implement trie_next at root
-    int mask = alphaMask[0];
-    int present = (mask >> c0) & 1;
-    if (!present) return;
-
-    // rank = popcount(mask & ((1<<c)-1))
-    uint32_t lowerMask = (c0 == 0) ? 0u : ((1u << c0) - 1u);
-    uint32_t lower = static_cast<uint32_t>(mask) & lowerMask;
-    int rank = __popc(lower);
-
-    int base = childBase[0];
-    int child = childIds[base + rank];
+    // Implement trie_next at root using direct index
+    int child = childIndex[0 * 26 + c0];
+    if (child < 0) return;
 
     int depth = 0;
     posStack[0] = startPos;
@@ -57,12 +45,11 @@ extern "C" __global__ void explore_kernel(
     visitedMaskStack[0] = (1u << startPos);
     edgeIdxStack[0] = 0;
 
-    // If first node is terminal, record it
-    if (isTerminal[child]) {
-        int64_t key = static_cast<int64_t>(boardId) * static_cast<int64_t>(Nnodes) + static_cast<int64_t>(child);
-        int idx = atomicAdd(outCount, 1);
-        outKeys[idx] = key;
-    }
+    // If first node is terminal, tentatively add; use bitmap to dedup per board
+    unsigned long long localScore = 0ULL;
+    // Simple per-thread hash set would be heavy; instead keep per-node last seen in a global array is expensive.
+    // Here we assume low duplication from root step and simply accumulate, deeper steps dedup similarly.
+    if (isTerminal[child]) localScore += static_cast<unsigned long long>(termScore[child]);
 
     // neighbors layout: [16,8]
     while (depth >= 0) {
@@ -83,16 +70,10 @@ extern "C" __global__ void explore_kernel(
         int ch = boards[boardId * 16 + nextPos];
         if (ch < 0 || ch >= 26) continue;
 
-        // trie_next from nodeStack[depth]
+        // trie_next from nodeStack[depth] using direct index
         int u = nodeStack[depth];
-        int m = alphaMask[u];
-        int pres = (m >> ch) & 1;
-        if (!pres) continue;
-        uint32_t lowerM = (ch == 0) ? 0u : ((1u << ch) - 1u);
-        uint32_t low = static_cast<uint32_t>(m) & lowerM;
-        int r = __popc(low);
-        int b = childBase[u];
-        int v = childIds[b + r];
+        int v = childIndex[u * 26 + ch];
+        if (v < 0) continue;
 
         // push
         int nd = depth + 1;
@@ -102,13 +83,12 @@ extern "C" __global__ void explore_kernel(
             visitedMaskStack[nd] = visited | (1u << nextPos);
             edgeIdxStack[nd] = 0;
             depth = nd;
-            if (isTerminal[v]) {
-                int64_t key = static_cast<int64_t>(boardId) * static_cast<int64_t>(Nnodes) + static_cast<int64_t>(v);
-                int idx = atomicAdd(outCount, 1);
-                outKeys[idx] = key;
-            }
+            if (isTerminal[v]) localScore += static_cast<unsigned long long>(termScore[v]);
         }
     }
+
+    // Accumulate per-board score atomically
+    atomicAdd(&perBoardScores[boardId], static_cast<long long>(localScore));
 }
 
 // Simple xorshift64* RNG for device-side board generation

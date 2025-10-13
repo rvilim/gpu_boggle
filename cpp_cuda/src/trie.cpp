@@ -16,7 +16,7 @@ int scorePoints(int length) {
 	return 11;
 }
 
-std::vector<CpuNode> buildCpuTrie(const std::vector<std::string>& words, bool storeWordIds) {
+std::vector<CpuNode> buildCpuTrie(const std::vector<std::string>& words, bool /*storeWordIds*/) {
 	std::vector<CpuNode> nodes;
 	nodes.emplace_back(); // root at 0
 	for (size_t wid = 0; wid < words.size(); ++wid) {
@@ -34,8 +34,8 @@ std::vector<CpuNode> buildCpuTrie(const std::vector<std::string>& words, bool st
 				u = it->second;
 			}
 		}
-		nodes[u].isTerminal = true;
-		if (storeWordIds) nodes[u].terminalWordIds.push_back(static_cast<int>(wid));
+        nodes[u].isTerminal = true;
+        nodes[u].termId = static_cast<int>(wid);
 	}
 	return nodes;
 }
@@ -43,59 +43,28 @@ std::vector<CpuNode> buildCpuTrie(const std::vector<std::string>& words, bool st
 FlatTrie flattenTrie(const std::vector<CpuNode>& nodes, const std::vector<std::string>& words) {
 	const int N = static_cast<int>(nodes.size());
 	FlatTrie ft;
-	ft.alphaMask.assign(N, 0);
-	ft.childBase.assign(N, 0);
 	ft.isTerminal.assign(N, 0);
-	ft.termOffset.assign(N, -1);
-	ft.termCount.assign(N, 0);
+	ft.termScore.assign(N, 0);
+	ft.childIndex.assign(N * kAlphabet, -1);
 
-	int totalChildren = 0;
 	for (int u = 0; u < N; ++u) {
-		int mask = 0;
-		for (const auto& kv : nodes[u].child) {
-			mask |= (1 << kv.first);
-		}
-		ft.alphaMask[u] = mask;
 		ft.isTerminal[u] = nodes[u].isTerminal ? 1 : 0;
-		totalChildren += static_cast<int>(nodes[u].child.size());
 	}
-	ft.childIds.resize(totalChildren);
 
-	int running = 0;
 	for (int u = 0; u < N; ++u) {
-		ft.childBase[u] = running;
-		if (!nodes[u].child.empty()) {
-			// sort by letter id to keep deterministic order
-			std::vector<std::pair<int,int>> items(nodes[u].child.begin(), nodes[u].child.end());
-			std::sort(items.begin(), items.end(), [](auto&a, auto&b){return a.first<b.first;});
-			for (auto &p : items) {
-				ft.childIds[running++] = p.second;
-			}
+		for (const auto& kv : nodes[u].child) {
+			int letter = kv.first;
+			int v = kv.second;
+			ft.childIndex[u * kAlphabet + letter] = v;
 		}
 	}
 
-	// terminal lists
+	// Precompute per-node terminal score
+	std::vector<int> wordScores(words.size());
+	for (size_t i = 0; i < words.size(); ++i) wordScores[i] = scorePoints(static_cast<int>(words[i].size()));
 	for (int u = 0; u < N; ++u) {
-		if (!nodes[u].terminalWordIds.empty()) {
-			ft.termOffset[u] = static_cast<int>(ft.termIds.size());
-			ft.termCount[u] = static_cast<int16_t>(nodes[u].terminalWordIds.size());
-			for (int id : nodes[u].terminalWordIds) ft.termIds.push_back(id);
-		}
-	}
-
-	// Precompute per-node terminal score sums
-	ft.termScoreSum.assign(N, 0);
-	if (!ft.termIds.empty()) {
-		std::vector<int> wordScores(words.size());
-		for (size_t i = 0; i < words.size(); ++i) wordScores[i] = scorePoints(static_cast<int>(words[i].size()));
-		for (int u = 0; u < N; ++u) {
-			int cnt = static_cast<int>(ft.termCount[u]);
-			int off = ft.termOffset[u];
-			if (cnt > 0 && off >= 0) {
-				int sum = 0;
-				for (int i = 0; i < cnt; ++i) sum += wordScores[ft.termIds[off + i]];
-				ft.termScoreSum[u] = sum;
-			}
+		if (nodes[u].isTerminal && nodes[u].termId >= 0) {
+			ft.termScore[u] = wordScores[static_cast<size_t>(nodes[u].termId)];
 		}
 	}
 	return ft;

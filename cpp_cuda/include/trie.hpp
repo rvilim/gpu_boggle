@@ -16,23 +16,18 @@ inline int letterId(char c) {
 
 struct CpuNode {
 	std::unordered_map<int, int> child; // letterId -> node index
-	std::vector<int> terminalWordIds;
+	int termId{-1};
 	bool isTerminal{false};
 };
 
 struct FlatTrie {
 	// Size N = number of nodes
-	std::vector<int32_t> alphaMask;     // [N]
-	std::vector<int32_t> childBase;     // [N]
-	std::vector<uint8_t> isTerminal;    // [N]
-	std::vector<int32_t> childIds;      // [M]
-	std::vector<int32_t> termOffset;    // [N], -1 if none
-	std::vector<int32_t> termIds;       // [T]
-	std::vector<int16_t> termCount;     // [N]
-	std::vector<int32_t> termScoreSum;  // [N]
+	std::vector<uint8_t> isTerminal;    // [N] 1 if terminal
+	std::vector<int32_t> termScore;     // [N] score for terminal word at node
+	std::vector<int32_t> childIndex;    // [N*26] direct mapping per letter, -1 if none
 };
 
-std::vector<CpuNode> buildCpuTrie(const std::vector<std::string>& words, bool storeWordIds = true);
+std::vector<CpuNode> buildCpuTrie(const std::vector<std::string>& words, bool storeWordIds = false);
 FlatTrie flattenTrie(const std::vector<CpuNode>& nodes, const std::vector<std::string>& words);
 
 // Build neighbor matrix for a boardSize x boardSize grid (8-connected), padded with -1 up to 8 neighbors per cell
