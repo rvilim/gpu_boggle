@@ -26,6 +26,7 @@ struct FlatTrie {
 	std::vector<int32_t> childBase;     // [N]
 	std::vector<uint8_t> isTerminal;    // [N]
 	std::vector<int32_t> childIds;      // [M]
+	std::vector<int32_t> childIndex;    // [N*26] direct mapping per letter, -1 if none
 	std::vector<int32_t> termOffset;    // [N], -1 if none
 	std::vector<int32_t> termIds;       // [T]
 	std::vector<int16_t> termCount;     // [N]

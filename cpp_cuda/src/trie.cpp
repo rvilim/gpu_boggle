@@ -48,6 +48,7 @@ FlatTrie flattenTrie(const std::vector<CpuNode>& nodes, const std::vector<std::s
 	ft.isTerminal.assign(N, 0);
 	ft.termOffset.assign(N, -1);
 	ft.termCount.assign(N, 0);
+    ft.childIndex.assign(static_cast<size_t>(N) * kAlphabet, -1);
 
 	int totalChildren = 0;
 	for (int u = 0; u < N; ++u) {
@@ -61,8 +62,8 @@ FlatTrie flattenTrie(const std::vector<CpuNode>& nodes, const std::vector<std::s
 	}
 	ft.childIds.resize(totalChildren);
 
-	int running = 0;
-	for (int u = 0; u < N; ++u) {
+    int running = 0;
+    for (int u = 0; u < N; ++u) {
 		ft.childBase[u] = running;
 		if (!nodes[u].child.empty()) {
 			// sort by letter id to keep deterministic order
@@ -70,6 +71,8 @@ FlatTrie flattenTrie(const std::vector<CpuNode>& nodes, const std::vector<std::s
 			std::sort(items.begin(), items.end(), [](auto&a, auto&b){return a.first<b.first;});
 			for (auto &p : items) {
 				ft.childIds[running++] = p.second;
+                // direct child index
+                ft.childIndex[static_cast<size_t>(u) * kAlphabet + static_cast<size_t>(p.first)] = p.second;
 			}
 		}
 	}
@@ -87,7 +90,17 @@ FlatTrie flattenTrie(const std::vector<CpuNode>& nodes, const std::vector<std::s
 	ft.termScoreSum.assign(N, 0);
 	if (!ft.termIds.empty()) {
 		std::vector<int> wordScores(words.size());
-		for (size_t i = 0; i < words.size(); ++i) wordScores[i] = scorePoints(static_cast<int>(words[i].size()));
+		for (size_t i = 0; i < words.size(); ++i) {
+			int effectiveLength = 0;
+			for (char c : words[i]) {
+				if (c == 'q') {
+					effectiveLength += 2; // treat 'q' as 'qu'
+				} else {
+					effectiveLength += 1;
+				}
+			}
+			wordScores[i] = scorePoints(effectiveLength);
+		}
 		for (int u = 0; u < N; ++u) {
 			int cnt = static_cast<int>(ft.termCount[u]);
 			int off = ft.termOffset[u];
