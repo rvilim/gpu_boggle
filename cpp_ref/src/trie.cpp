@@ -58,69 +58,68 @@ std::vector<CpuNode> buildCpuTrie(const std::vector<std::string>& words) {
 
 
 FlatTrie flattenTrie(const std::vector<CpuNode>& nodes, const std::vector<std::string>& words) {
-    const size_t N = nodes.size();
-    FlatTrie ft;
+	const size_t N = nodes.size();
+	FlatTrie ft;
 
-    // First pass: sizes
-    ft.isTerminal.assign(N, 0);
-    ft.termScore.assign(N, 0);
-    ft.childIndex.assign(N * 26, -1);
-    for (size_t u = 0; u < N; ++u) {
-        ft.isTerminal[u] = nodes[u].isTerminal ? 1 : 0;
-    }
-
-    // Second pass: direct childIndex mapping only
-    for (size_t u = 0; u < N; ++u) {
-        for (const auto& kv : nodes[u].child) {
-            int letter = static_cast<int>(kv.first);
-            int v = static_cast<int>(kv.second);
-            ft.childIndex[u * 26 + letter] = v;
-        }
-    }
-
-    // Precompute per-node terminal scores
-    std::vector<int> wordScores(words.size());
-    for (size_t i = 0; i < words.size(); ++i) {
-        wordScores[i] = scorePoints(words[i]);
-    }
-    for (size_t u = 0; u < N; ++u) {
-        if (nodes[u].isTerminal && nodes[u].termId >= 0) {
-            ft.termScore[u] = wordScores[static_cast<size_t>(nodes[u].termId)];
-        }
-    }
-    return ft;
-}
-
-
-
-std::vector<int32_t> computeNeighbourMatrix(int32_t boardWidth, int32_t boardHeight) {
-	const int32_t numCells = boardWidth * boardHeight;
-	const int32_t maxDeg = 8;
-	std::vector<int32_t> neighbors(numCells * maxDeg, -1);
-	
-	for (int32_t idx = 0; idx < numCells; ++idx) {
-		int32_t r = idx / boardWidth;
-		int32_t c = idx % boardWidth;
-		int32_t write = 0;
-		
-		// Check all 8 surrounding cells (including diagonals)
-		for (int32_t dr = -1; dr <= 1; ++dr) {
-			for (int32_t dc = -1; dc <= 1; ++dc) {
-				if (dr == 0 && dc == 0) continue; // Skip the cell itself
-				
-				int32_t rr = r + dr;
-				int32_t cc = c + dc;
-				
-				// Check if neighbor is within bounds
-				if (rr >= 0 && rr < boardHeight && cc >= 0 && cc < boardWidth) {
-					neighbors[idx * maxDeg + write] = rr * boardWidth + cc;
-					++write;
-				}
-			}
+	// Allocate and initialize
+	ft.nodes.resize(N);
+	for (size_t u = 0; u < N; ++u) {
+		ft.nodes[u].isTerminal = nodes[u].isTerminal ? 1u : 0u;
+		ft.nodes[u].termScore = 0;
+		// init childIndex row to -1
+		for (int c = 0; c < nAlphabet; ++c) {
+			ft.nodes[u].childIndex[c] = -1;
 		}
 	}
-	
-	return neighbors;
+
+	// Fill direct childIndex mapping
+	for (size_t u = 0; u < N; ++u) {
+		for (const auto& kv : nodes[u].child) {
+			int letter = static_cast<int>(kv.first);
+			int v = static_cast<int>(kv.second);
+			ft.nodes[u].childIndex[letter] = v;
+		}
+	}
+
+	// Precompute per-node terminal scores
+	std::vector<int> wordScores(words.size());
+	for (size_t i = 0; i < words.size(); ++i) {
+		wordScores[i] = scorePoints(words[i]);
+	}
+	for (size_t u = 0; u < N; ++u) {
+		if (nodes[u].isTerminal && nodes[u].termId >= 0) {
+			ft.nodes[u].termScore = wordScores[static_cast<size_t>(nodes[u].termId)];
+		}
+	}
+	return ft;
+}
+
+std::pair<std::vector<uint16_t>, std::vector<uint8_t>> computeNeighbours(int32_t boardWidth, int32_t boardHeight) {
+    const int32_t numCells = boardWidth * boardHeight;
+    const int32_t maxDeg = 8;
+    std::vector<uint16_t> neighbors(static_cast<size_t>(numCells) * maxDeg, 0);
+    std::vector<uint8_t> degrees(static_cast<size_t>(numCells), 0);
+
+    for (int32_t idx = 0; idx < numCells; ++idx) {
+        int32_t r = idx / boardWidth;
+        int32_t c = idx % boardWidth;
+        int32_t write = 0;
+
+        for (int32_t dr = -1; dr <= 1; ++dr) {
+            for (int32_t dc = -1; dc <= 1; ++dc) {
+                if (dr == 0 && dc == 0) continue;
+                int32_t rr = r + dr;
+                int32_t cc = c + dc;
+                if (rr >= 0 && rr < boardHeight && cc >= 0 && cc < boardWidth) {
+                    neighbors[static_cast<size_t>(idx) * maxDeg + write] = static_cast<uint16_t>(rr * boardWidth + cc);
+                    ++write;
+                }
+            }
+        }
+        degrees[static_cast<size_t>(idx)] = static_cast<uint8_t>(write);
+    }
+
+    return {std::move(neighbors), std::move(degrees)};
 }
 
 }

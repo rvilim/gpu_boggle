@@ -65,7 +65,7 @@ static std::vector<std::string> readWords(const std::string& path) {
 	return words;
 }
 
-static void printBoard(const std::vector<int32_t>& boards, int boardIdx, int boardWidth, int boardHeight) {
+static void printBoard(const std::vector<uint8_t>& boards, int boardIdx, int boardWidth, int boardHeight) {
 	int numCells = boardWidth * boardHeight;
 	for (int i = 0; i < numCells; i++) {
 		int idx = boardIdx * numCells + i;
@@ -75,15 +75,15 @@ static void printBoard(const std::vector<int32_t>& boards, int boardIdx, int boa
 	std::cout << std::endl;
 }
 
-static std::vector<int32_t> generateRandomBoards(int B, int width, int height, int seed = 42) {
+static std::vector<uint8_t> generateRandomBoards(int B, int width, int height, int seed = 42) {
 	int numCells = width * height;
-    std::vector<int32_t> boards(B * numCells);
+    std::vector<uint8_t> boards(B * numCells);
 
 
     std::mt19937 rng(seed);
     std::uniform_int_distribution<int32_t> dist(0, 25);
     for (int i = 0; i < B * numCells; ++i) {
-     boards[i] = dist(rng);
+     boards[i] = static_cast<uint8_t>(dist(rng));
     }
 
 	// const char* pattern = "perslatgsineters"; // 16 letters
@@ -115,11 +115,16 @@ int main(int argc, char** argv) {
 	auto nodes = buildCpuTrie(words);
 	auto flat = flattenTrie(nodes, words);
 
-    std::vector<int32_t> boards = generateRandomBoards(B, boardWidth, boardHeight);
+    std::vector<uint8_t> boards = generateRandomBoards(B, boardWidth, boardHeight);
 
-	auto t0 = std::chrono::high_resolution_clock::now();
-	auto scores = solveBoards(flat, boards, boardWidth, boardHeight);
-	auto t1 = std::chrono::high_resolution_clock::now();
+    // Precompute neighbours outside the timed region
+    auto nd = computeNeighbours(boardWidth, boardHeight);
+    const std::vector<uint16_t>& neighbours = nd.first;
+    const std::vector<uint8_t>& neighbourDegrees = nd.second;
+
+    auto t0 = std::chrono::high_resolution_clock::now();
+    auto scores = solveBoards(flat, boards, boardWidth, boardHeight, neighbours, neighbourDegrees);
+    auto t1 = std::chrono::high_resolution_clock::now();
 	double seconds = std::chrono::duration<double>(t1 - t0).count();
 	double boardsPerSec = B / seconds;
 

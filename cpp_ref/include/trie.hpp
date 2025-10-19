@@ -18,15 +18,19 @@ struct CpuNode {
 	bool isTerminal{false};
 };
 
+struct FlatNode {
+	uint8_t isTerminal{0};
+	int32_t termScore{0};
+	int32_t childIndex[nAlphabet]; // direct mapping per letter, -1 if none
+};
+
 struct FlatTrie {
 	// Size N = number of nodes
-	std::vector<uint8_t> isTerminal;  // [N] 1 if terminal
-	std::vector<int32_t> termScore;   // [N] precomputed score for terminal word
-	std::vector<int32_t> childIndex;  // [N*26] direct mapping per letter, -1 if none
+	std::vector<FlatNode> nodes;  // Array-of-structs layout
 };
 
 std::vector<CpuNode> buildCpuTrie(const std::vector<std::string>& words);
 FlatTrie flattenTrie(const std::vector<CpuNode>& nodes, const std::vector<std::string>& words);
-std::vector<int32_t> computeNeighbourMatrix(int32_t boardWidth, int32_t boardHeight);
+std::pair<std::vector<uint16_t>, std::vector<uint8_t>> computeNeighbours(int32_t boardWidth, int32_t boardHeight);
 
 }
